@@ -1,11 +1,11 @@
 # Trainium workshop: native PyTorch, fine-tuning, and vLLM Neuron
 
-One notebook, `trainium_workshop.ipynb`, with three labs. It runs on a single **trn2.3xlarge** using the **Deep Learning AMI Neuron torch-neuronx 2.14.0 (Ubuntu 24.04)**, Neuron SDK 2.33.
+One notebook, `trainium_workshop.ipynb`, with three labs. It runs on a single **trn2.3xlarge** using the **Deep Learning AMI Neuron (Ubuntu 26.04)** (the multi-framework DLAMI) on Neuron SDK 2.34.
 
 | Lab | Topic | Model | NeuronCores |
 |---|---|---|---|
 | 1 | Native PyTorch (TorchNeuron): eager, autograd, `torch.compile`, static shapes, CPU-fallback checks | small MLPs | 1, interactive in the kernel |
-| 2 | LoRA fine-tuning, data-parallel (4 replicas, hand-written gradient all-reduce); before/after eval with tensor parallelism and compiled `generate()`; merge | Qwen3-8B | all 4 (`torchrun`) |
+| 2 | LoRA fine-tuning, data-parallel (4 replicas, hand-written gradient all-reduce); saved as a PEFT LoRA adapter; before/after eval with tensor parallelism and compiled `generate()`; merge for serving | Qwen3-8B | all 4 (`torchrun`) |
 | 3 | Serving the fine-tuned model with vLLM Neuron at TP=4 (OpenAI API, streaming, batching, benchmark) | Qwen3-8B | all 4 |
 
 Plan on about 2 hours with a cold compile cache.
@@ -18,7 +18,7 @@ Use a capacity block, since trn2.3xlarge is often only available that way. Use a
 aws ec2 run-instances \
   --region <region> \
   --instance-type trn2.3xlarge \
-  --image-id resolve:ssm:/aws/service/neuron/dlami/torch-neuronx-2.14.0/ubuntu-24.04/latest/image_id \
+  --image-id resolve:ssm:/aws/service/neuron/dlami/multi-framework/ubuntu-26.04/latest/image_id \
   --key-name <key-pair> \
   --security-group-ids <sg-with-ssh> \
   --subnet-id <subnet-in-the-capacity-block-az> \
@@ -30,12 +30,15 @@ aws ec2 run-instances \
 
 ## 2. Start JupyterLab on the instance
 
+SSH to the instance, clone this repository to get the notebook, and start JupyterLab from the clone:
+
 ```bash
-scp -i <key>.pem trainium_workshop.ipynb ubuntu@<ip>:~/
 ssh -i <key>.pem ubuntu@<ip>
 
-source /opt/aws_neuronx_venv_torch_neuronx_2_14_0/bin/activate
-pip install "jupyterlab==4.4.9" "ipykernel==6.30.1"
+git clone https://github.com/tohwsw/trainium-workshop.git ~/trainium-workshop-repo
+cd ~/trainium-workshop-repo
+
+source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
 python -m ipykernel install --user --name torch-neuronx --display-name "Python (torch-neuronx)"
 jupyter lab --no-browser --ip 127.0.0.1 --port 8888
 ```
@@ -62,20 +65,24 @@ Then paste the copied URL into your laptop's browser. The tunnel forwards `127.0
 If the URL has scrolled away, print it again on the instance:
 
 ```bash
-source /opt/aws_neuronx_venv_torch_neuronx_2_14_0/bin/activate
+source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
 jupyter server list
 ```
 
 Keep the token private. Anyone with it and a route to the port can run code on the instance.
 
-Select the **Python (torch-neuronx)** kernel and run the cells from the top.
+In JupyterLab, open `trainium_workshop.ipynb`, select the **Python (torch-neuronx)** kernel, and run the cells from the top.
 
-The notebook writes a few files next to itself: `workshop_common.py`, `setup_vllm_env.sh`, `lora_utils.py`, `evaluate_tp.py`, and `train_lora_dp.py`. Start Jupyter from a writable directory, such as your home directory.
+The notebook writes a few files next to itself: `workshop_common.py`, `setup_vllm_env.sh`, `lora_utils.py`, `evaluate_tp.py`, `train_lora_dp.py`, and `merge_adapter.py`. The repository's `.gitignore` ignores them, so they don't show up as changes in the clone.
+
+The clone goes in `~/trainium-workshop-repo` because the notebook uses `~/trainium-workshop` for model weights, compile caches, and logs (see section 3). Keep the two apart so the checkout stays clean.
+
+To pick up a newer version of the workshop later, run `git pull` in `~/trainium-workshop-repo`.
 
 ## 3. What the notebook does in the background
 
 - Downloads `Qwen/Qwen3-8B` to `/opt/dlami/nvme/models` (local NVMe), or `~/trainium-workshop/models` if there's no NVMe. Set `WORKSHOP_MODEL_ROOT` to override.
-- Finds a vLLM Neuron environment at `/opt/aws_neuronx_venv_pytorch_inference_vllm_*` (present on the multi-framework DLAMI). If there isn't one, it builds `~/trainium-workshop/vllm-venv` from `vllm-project/vllm-neuron` branch `release-0.29.0.1.2.0`.
+- Finds a vLLM Neuron environment at `/opt/aws_neuronx_venv_pytorch_inference_vllm_*` (the multi-framework DLAMI has `/opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0`). If there isn't one, it builds `~/trainium-workshop/vllm-venv-v0.32.0.1.3.0` from the `vllm-project/vllm-neuron` release tag `v0.32.0.1.3.0` (vLLM 0.32.0).
 - Keeps compile caches in `~/trainium-workshop/cache` (on EBS, so they survive a stop/start).
 - Writes logs to `~/trainium-workshop/logs/`.
 
@@ -90,29 +97,14 @@ Compile caches are keyed on the compiler version, LNC setting, and shapes. Don't
 
 ## 5. Notes and limitations
 
-- **Model support:** vLLM Neuron for SDK 2.33 lists Qwen3-32B as a validated Qwen3 text model. Its validated config needs 8 logical NeuronCores, which doesn't fit a trn2.3xlarge. This workshop serves Qwen3-8B, which has the same `Qwen3ForCausalLM` architecture and is the model the TorchNeuron Hugging Face inference tutorial validates.
-- **LoRA serving:** vLLM Neuron doesn't support LoRA adapters yet, so Lab 2 merges the adapter into the base weights.
+- **Model support:** vLLM Neuron for SDK 2.34 lists Qwen3-32B as a validated Qwen3 text model. Its validated config needs 8 logical NeuronCores, which doesn't fit a trn2.3xlarge. This workshop serves Qwen3-8B, which has the same `Qwen3ForCausalLM` architecture and is the model the TorchNeuron Hugging Face inference tutorial validates.
+- **LoRA adapter and serving:** Lab 2 saves the fine-tune as a LoRA adapter in the Hugging Face PEFT format (about 175 MB in `MODEL_ROOT/Qwen3-8B-anycompany-lora`), and 2.7 evaluates it by merging it into the tensor-parallel shards in memory. vLLM Neuron 0.32 serves LoRA adapters only for Llama models (Qwen3 fails at startup with `--enable-lora`), so 2.8 merges the adapter into a full checkpoint on the CPU for Lab 3.
 - **Kernel restart after Lab 1:** a process keeps its NeuronCores until it exits, so the kernel restarts at the end of Lab 1. After that the kernel never imports `torch`, so the `torchrun` workers (Lab 2) and the vLLM server (Lab 3) can each take all 4 cores. If a Lab 2 or Lab 3 step fails with a device-busy error, check `neuron-top` for a leftover process, such as an unstopped vLLM server or a crashed `torchrun` worker. Background jobs record their state in `~/trainium-workshop/logs/*.pid` and `*.exit`, so they survive kernel restarts.
 - **Lab 2 data parallelism:** each worker holds a full 16.4 GB replica on its 24 GB core. Only the LoRA gradients (~44M parameters) are all-reduced. PyTorch DDP isn't used because its startup sync would broadcast all 8B frozen base weights.
-- **TorchNeuron and vLLM Neuron are Beta** in SDK 2.33. APIs may change between releases.
+- **TorchNeuron is Beta** in SDK 2.34, so its APIs may change between releases. vLLM Neuron is GA as of 0.32.0.1.3.0.
+- **LNC:** vLLM Neuron 0.32 defaults to LNC 1. Lab 3 sets `NEURON_LOGICAL_NC_CONFIG=2` so the server sees the same 4 logical cores as Labs 1 and 2.
+- **Ubuntu 26.04 and Python 3.14:** the Ubuntu 26.04 DLAMI's virtual environments use Python 3.14. The packages that 0.3 installs (`transformers==5.19.0`, `accelerate==1.15.0`) have Python 3.14 wheels.
 
-## 6. Troubleshooting (issues found in the test run)
-
-These are fixed in the notebook. They're listed here so you recognise them if an attendee runs an older copy.
-
-| Symptom | Cause | Fix in the notebook |
-|---|---|---|
-| 2.4 or 2.6 fails with `... requires accelerate` | Transformers needs `accelerate` to load a model with `device_map` or `tp_plan` | 0.3 installs `accelerate==1.15.0` |
-| vLLM server fails with `No EFA device found ...` | vLLM Neuron pins CPU threads near the EFA adapter; trn2.3xlarge has none, and a trn2.48xlarge launched without EFA interfaces has none either | 3.2 sets `NEURON_SKIP_EFA_AFFINITY=1` |
-| vLLM server fails during compile with `posix_spawn failed: No such file or directory` | The Neuron compiler (`neuronx-cc`) is looked up on `PATH`, and the server isn't run from an activated venv | 3.2 and 3.7 put the vLLM venv's `bin` first on `PATH` |
-| `NameError: name 'RESULTS_DIR' is not defined` (or another helper) | The kernel restarted, for example after Jupyter was restarted following a dropped SSH session | Rerun the first cell of Lab 2 ("After the restart, start here") and 2.1. 2.7 reloads the baseline answers from disk |
-
-To find the real error when a `torchrun` step or the vLLM server fails, check `~/trainium-workshop/logs/`. The notebook only shows rank 0's console. Each worker's output is in `logs/<step>/`, and the server's is in `logs/vllm_server.log`.
-
-Run Jupyter inside `tmux` so a dropped SSH connection doesn't take the kernel and any running job down with it.
-
-**Known limitation:** the fine-tuned model is overfitted (final loss about 0.003 after 5 epochs on 30 examples). It answers single policy questions well, but a multi-part question such as the one in 3.4 can make it repeat "Happy trails!" until it hits `max_tokens` under greedy decoding, and it may mix up facts. Training for 2 epochs, adding mixed and general examples, or serving with Qwen's recommended sampling settings (`temperature=0.7, top_p=0.8, top_k=20`) would reduce this.
-
-## 7. Clean up
+## 6. Clean up
 
 Stop the vLLM server (Lab 3.9), then stop or terminate the instance.
