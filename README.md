@@ -25,24 +25,46 @@ aws ec2 run-instances \
   --instance-market-options MarketType=capacity-block \
   --capacity-reservation-specification "CapacityReservationTarget={CapacityReservationId=<cr-id>}" \
   --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":500,"VolumeType":"gp3","Iops":16000,"Throughput":1000}}]' \
-  --metadata-options HttpTokens=required,HttpEndpoint=enabled
+  --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=trainium-workshop}]' \
+  --query 'Instances[0].InstanceId' --output text
 ```
+The command prints the instance ID. Get the public IP once the instance is running:
+```bash
+aws ec2 describe-instances --region <region> --instance-ids <instance-id> \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
+```
+The subnet needs a route to an internet gateway and must assign public IPs, so the instance can download the model and packages and you can SSH in. The security group needs inbound TCP 22 from your IP and must allow all outbound traffic. Port 8888 stays closed, because Jupyter is reached through the SSH tunnel in section 2.
 
 ## 2. Start JupyterLab on the instance
-
-SSH to the instance, clone this repository to get the notebook, and start JupyterLab from the clone:
-
+SSH to the instance, clone this repository to get the notebook, and activate the Python environment:
 ```bash
 ssh -i <key>.pem ubuntu@<ip>
-
 git clone https://github.com/tohwsw/trainium-workshop.git ~/trainium-workshop-repo
 cd ~/trainium-workshop-repo
-
 source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
 python -m ipykernel install --user --name torch-neuronx --display-name "Python (torch-neuronx)"
+```
+### Optional: Hugging Face token (recommended)
+The notebook downloads Qwen3-8B from Hugging Face without logging in. Hugging Face rate-limits anonymous downloads from shared cloud IPs, so the download can fail with `429 Too Many Requests`. A free token avoids this. You can skip this step, and if the download fails later you can come back to it.
+
+1. On your laptop, create a token at https://huggingface.co/settings/tokens. Choose **Create new token**, type **Read**, and copy it.
+2. On the instance, in the same terminal where you ran the commands above, run:
+   ```bash
+   printf "HF token: "; read -rs HF_TOKEN; echo; export HF_TOKEN
+   ```
+3. The terminal shows `HF token:`. Paste your token and press Enter. Nothing appears as you paste, which is normal. To skip the token, press Enter without pasting.
+4. Check that it is set, without printing it: `[ -n "$HF_TOKEN" ] && echo "token set" || echo "no token"`
+
+The token exists only in this terminal session. It is never written to a file, and you shouldn't paste it into the notebook or commit it. Start JupyterLab from this same terminal, because the notebook's background download inherits the token from it.
+
+If the download already failed with a 429, stop JupyterLab (Ctrl+C), run the `printf` line above, start JupyterLab again, and rerun cell 0.4 in the notebook. It restarts the failed download.
+
+This Hugging Face token is separate from the `token=` value in the JupyterLab URL below, which is only the Jupyter login.
+### Start JupyterLab
+```bash
 jupyter lab --no-browser --ip 127.0.0.1 --port 8888
 ```
-
 When JupyterLab starts, it prints the URL to use. It includes a login token:
 
 ```text
